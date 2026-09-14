@@ -1,7 +1,7 @@
 """
 title: Model Router with Load Balancing
 author: ticoneva, open-webui, atgehrhardt,
-version: 0.9
+version: 0.10
 """
 
 from pydantic import BaseModel, Field
@@ -58,7 +58,16 @@ class Filter:
         )
         skip_online_check: bool = Field(
             default=False,
-            description="Skip fetching the online/offline status JSON and treat all models as online. Time ranges are still observed.",
+            description=(
+                "Ignore the status JSON for models with a metrics URL: their liveness is "
+                "determined by their own /metrics endpoint instead (an unreachable endpoint "
+                "already excludes them from routing). The status JSON is periodic real-request "
+                "health checking, so a saturated instance is marked offline — this valve lets "
+                "a reachable metrics endpoint contradict that. Models without a metrics URL "
+                "still respect the JSON (offline in JSON -> excluded; absent -> online), so "
+                "the JSON is only fetched when such a model is configured or this valve is off. "
+                "Time ranges are still observed for all models."
+            ),
         )
         load_strategy: Literal["load_aware", "busy_exclude", "least_load"] = Field(
             default="least_load",
@@ -78,7 +87,14 @@ class Filter:
         )
         sticky_routing: bool = Field(
             default=True,
-            description="When enabled, a user's requests are routed to the same load-balancer model they used within the last sticky_ttl_minutes, unless that model is offline (busy models are still used). Falls back to normal selection otherwise.",
+            description=(
+                "When enabled, a user's requests are routed to the same load-balancer model they "
+                "used within the last sticky_ttl_minutes, unless that model is actually down "
+                "(busy models are still used). Liveness of the sticky target: with "
+                "skip_online_check on and a metrics URL, its /metrics endpoint decides "
+                "(reachable keeps the user even when saturated; unreachable breaks affinity); "
+                "otherwise the status JSON decides. Falls back to normal selection otherwise."
+            ),
         )
         sticky_ttl_minutes: int = Field(
             default=5,
@@ -155,6 +171,24 @@ class Filter:
             )
         except Exception:
             pass
+
+    @staticmethod
+    def _entry_stale(entry, now_ts: float, ttl: float) -> bool:
+        """True when a (load_or_None, fetch_ts) metrics-cache entry needs
+        refetching: missing, holds a failed fetch, or older than ttl."""
+        return entry is None or entry[0] is None or (now_ts - entry[1]) >= ttl
+
+    def _refresh_load(self, url: str) -> Optional[float]:
+        """Return a fresh-enough load for one metrics URL, fetching when the
+        cache is stale. None means the fetch failed (endpoint unreachable)."""
+        ttl = self.valves.metrics_cache_ttl
+        now_ts = time.monotonic()
+        entry = self._metrics_cache.get(url)
+        if not self._entry_stale(entry, now_ts, ttl):
+            return entry[0]
+        val = fetch_model_load(url, self.valves.load_metric, timeout=2.0)
+        self._metrics_cache[url] = (val, now_ts)
+        return val
 
     async def inlet(
         self,
@@ -376,9 +410,19 @@ class Filter:
                         ]
 
                     if primary_models or backup_models:
-                        # Fetch model online/offline status from scrp-chat-status.json
+                        # Fetch model online/offline status from scrp-chat-status.json.
+                        # The JSON is only consulted when something depends on it:
+                        # always when the valve is off, and (even with the valve on)
+                        # while any pool model has no metrics URL to serve as its
+                        # own liveness signal. An all-URL pool with the valve on
+                        # therefore makes zero JSON fetches.
+                        need_status_json = (
+                            not self.valves.skip_online_check
+                            or any(url is None for _, _, url in primary_models)
+                            or any(url is None for _, _, url in backup_models)
+                        )
                         offline_models = None
-                        if not self.valves.skip_online_check:
+                        if need_status_json:
                             try:
                                 req = urllib.request.Request(
                                     "https://scrp-login.econ.cuhk.edu.hk/scrp-chat-status.json",
@@ -394,17 +438,23 @@ class Filter:
                             except Exception:
                                 pass  # If fetch fails, treat all models as online (no filtering)
 
-                        # Filter out offline models; if a model is not in the status JSON, assume it is online
+                        # Filter out offline models; if a model is not in the status JSON, assume it is online.
+                        # With skip_online_check on, models with a metrics URL are exempt — their
+                        # /metrics endpoint is the liveness signal (see Gate 2) and can contradict
+                        # the JSON, whose periodic probe marks saturated-but-alive instances
+                        # offline. URL-less models have no such contradiction, so the JSON governs.
                         if offline_models is not None:
                             available_primary = [
                                 (mid, w, url)
                                 for mid, w, url in primary_models
                                 if mid not in offline_models
+                                or (self.valves.skip_online_check and url is not None)
                             ]
                             available_backup = [
                                 (mid, w, url)
                                 for mid, w, url in backup_models
                                 if mid not in offline_models
+                                or (self.valves.skip_online_check and url is not None)
                             ]
                             # If all models are offline, fall back to the full list
                             if not available_primary and not available_backup:
@@ -423,12 +473,21 @@ class Filter:
                         else:
                             selection_pool = weighted_models
 
+                        url_by_mid = {mid: url for mid, _, url in selection_pool}
+
                         # Sticky routing: if this user was routed to one of the
                         # currently-eligible models within the sticky window, keep
-                        # them on it unless it is actually offline. Busy models are
-                        # deliberately NOT disqualified here — only true offline
-                        # status (from the status JSON) breaks stickiness. This
-                        # preserves the affinity even under load.
+                        # them on it unless it is actually down. Busy models are
+                        # deliberately NOT disqualified here — this preserves the
+                        # affinity even under load, so a heavy user cannot
+                        # cascade across instances.
+                        #
+                        # Liveness of the sticky target: with skip_online_check on
+                        # and a metrics URL, the /metrics endpoint is the signal —
+                        # reachable keeps the user (even when the JSON flags the
+                        # model offline, since its periodic probe marks saturated
+                        # instances offline) while unreachable breaks affinity
+                        # immediately. Otherwise the status JSON decides, as before.
                         #
                         # The sticky state is namespaced: by default it uses the ID
                         # of the model calling the filter (the load-balancer base
@@ -444,20 +503,26 @@ class Filter:
                             sticky_model = self._get_sticky_model(
                                 sticky_namespace, __user__["id"]
                             )
-                            if (
-                                sticky_model
-                                and sticky_model in pool_ids
-                                and (
-                                    offline_models is None
-                                    or sticky_model not in offline_models
-                                )
-                            ):
-                                selected_model = sticky_model
-                                used_sticky = True
-                                # Refresh the sticky window so continued use keeps affinity.
-                                self._set_sticky_model(
-                                    sticky_namespace, __user__["id"], sticky_model
-                                )
+                            if sticky_model and sticky_model in pool_ids:
+                                sticky_url = url_by_mid.get(sticky_model)
+                                if (
+                                    self.valves.skip_online_check
+                                    and sticky_url is not None
+                                ):
+                                    sticky_alive = (
+                                        self._refresh_load(sticky_url) is not None
+                                    )
+                                else:
+                                    sticky_alive = offline_models is None or (
+                                        sticky_model not in offline_models
+                                    )
+                                if sticky_alive:
+                                    selected_model = sticky_model
+                                    used_sticky = True
+                                    # Refresh the sticky window so continued use keeps affinity.
+                                    self._set_sticky_model(
+                                        sticky_namespace, __user__["id"], sticky_model
+                                    )
 
                         if not used_sticky:
                             # Resolve live load for any pool entry with a metrics URL.
@@ -467,12 +532,10 @@ class Filter:
                             now_ts = time.monotonic()
                             stale_urls = set()
                             for _, _, url in selection_pool:
-                                if url and url not in self._metrics_cache:
+                                if url and self._entry_stale(
+                                    self._metrics_cache.get(url), now_ts, ttl
+                                ):
                                     stale_urls.add(url)
-                                elif url:
-                                    cached_val, cached_ts = self._metrics_cache[url]
-                                    if cached_val is None or (now_ts - cached_ts) >= ttl:
-                                        stale_urls.add(url)
                             if stale_urls:
                                 urls = list(stale_urls)
                                 with concurrent.futures.ThreadPoolExecutor(
@@ -507,7 +570,6 @@ class Filter:
                             # URL keep load None (no signal -> fail open, never excluded). If every
                             # URL-bearing model failed, fall back to the whole pool with load 0 so
                             # routing degrades to static weighting rather than failing outright.
-                            url_by_mid = {mid: url for mid, _, url in selection_pool}
                             live_pool = [
                                 (mid, w, load)
                                 for mid, w, load in pool_with_load
