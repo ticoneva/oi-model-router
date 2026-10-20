@@ -49,3 +49,15 @@ An Open WebUI filter that routes requests to different models based on content t
 1. Vision routing (if enabled and images found)
 2. Chinese routing (if enabled and Chinese text detected)
 3. Load balancer (if configured)
+
+## Sticky Routing Admin Tool (`sticky-admin-tool.py`)
+
+An Open WebUI tool (companion to the filter) that manages the sticky-routing state the filter keeps in Redis. It reads/writes the same keys (`oi-model-router:sticky:{router}:{user_id}`), so its `redis_url` and `sticky_ttl_minutes` valves must match the filter's.
+
+Operations:
+
+- `query_sticky_routing(user, router)`: report which server a user is pinned to and the remaining sticky window, per router identifier. Admins may query anyone; everyone else can query only themselves (empty `user` means "me"). With `__request__` available, pins whose model no longer exists on the instance are flagged in the report.
+- `set_sticky_routing(user, model_id, router, confirm)`: admin-only; re-pin a user to another load-balancer member model. The pin takes effect on the user's next request and is refreshed while they keep using it. `router` is the sticky identifier (the filter's `sticky_router_id`, or the load-balancer base model's ID when that valve is empty); empty `router` re-pins every identifier the user currently has state under. Model IDs are validated against the instance's registry via `__request__` (fail-open when unavailable) — the filter hard-excludes unknown IDs, so such a pin would never apply. A pin still only takes effect while the model is part of that router's `load_balancer_models` pool, which the tool cannot see.
+- `clear_sticky_routing(user, router, confirm)`: admin-only; delete the pin(s) so the user's next request is load-balanced freshly.
+
+All modifications require `confirm=true` (guards against accidental model-triggered calls). Non-admins can never modify — not even their own pin. User resolution (ID/email/name) mirrors `oi-rate-limiter/credit-admin-tool.py`, handling both the pre-0.9 sync and 0.9+ async user repository APIs. Tests: `python3 test-sticky-admin-tool.py` (includes interop tests against `model-router.py`'s own key format and read/write paths).
