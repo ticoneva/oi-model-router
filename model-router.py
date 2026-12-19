@@ -26,7 +26,7 @@ class Filter:
         )
         load_balancer_models: str = Field(
             default="",
-            description="A list of model IDs for the load balancer, one per line. Format: 'model_id:weight [metrics_url] [HH:MM-HH:MM]' — fields are whitespace-separated and order-free. The first token is always 'model_id:weight'; optional extra tokens are recognised by pattern: a URL (starts with 'http://' or 'https://') pointing at the model's vLLM /metrics endpoint for load-aware routing, and a time range 'HH:MM-HH:MM' (24-hour, server local time). Weight and both optional tokens may be omitted. Default weight is 1 if not specified. Use weight 0 to designate a model as a backup — it will only be selected when all primary (weight > 0) models are unavailable. Time ranges restrict when the model is eligible; overnight ranges like '22:00-06:00' cross midnight. End time is exclusive. Models with malformed or out-of-range time windows are skipped.",
+            description="A list of model IDs for the load balancer, one per line. Format: 'model_id:weight [metrics_url] [HH:MM-HH:MM]' — fields are whitespace-separated and order-free. The first token is always 'model_id:weight'; optional extra tokens are recognised by pattern: a URL (starts with 'http://' or 'https://') pointing at the model's vLLM /metrics endpoint for load-aware routing, and a time range 'HH:MM-HH:MM' (24-hour, server local time). Weight and both optional tokens may be omitted. Default weight is 1 if not specified. Use weight 0 to designate a model as a backup — it will only be selected when all primary (weight > 0) models are unavailable. Time ranges restrict when the model is eligible; overnight ranges like '22:00-06:00' cross midnight. End time is exclusive. Models with malformed or out-of-range time windows are skipped. Lines starting with '#' (or '# ' after whitespace) are comments and ignored — use them to temporarily comment out a node without deleting it; '#' preceded by whitespace also starts an inline comment.",
         )
         enable_chinese_routing: bool = Field(
             default=False,
@@ -321,11 +321,13 @@ class Filter:
         used_load = None  # load value of the selected model, if a metrics URL was involved
         all_models_unknown = False  # every configured model ID failed the existence check
         if self.valves.load_balancer_models.strip():
-            lines = [
-                m.strip()
-                for m in self.valves.load_balancer_models.strip().split("\n")
-                if m.strip()
-            ]
+            # '#' starts a comment: at line start or preceded by whitespace.
+            # Truncate inline comments, then drop blank and comment-only lines.
+            lines = []
+            for m in self.valves.load_balancer_models.split("\n"):
+                m = re.split(r"(?:^|\s)#", m, maxsplit=1)[0].strip()
+                if m:
+                    lines.append(m)
             if lines:
                 # Parse model IDs, weights, optional metrics URLs, and optional time ranges.
                 # Format per line: "model_id:weight [metrics_url] [HH:MM-HH:MM]"

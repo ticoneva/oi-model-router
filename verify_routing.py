@@ -305,6 +305,34 @@ async def main():
     got = await run_inlet(f, req, n=5)
     check(set(got) == {"good"}, f"sticky: URL-less JSON-offline breaks affinity (got {set(got)})")
 
+    # --- '#' comments in load_balancer_models ---
+
+    # 18. Full-line comments and blank lines are dropped.
+    f, req = make_filter("# a comment\n\n   # indented comment\ngood:1\nother:1")
+    got = await run_inlet(f, req, n=10)
+    check(set(got) == {"good", "other"}, f"comment lines ignored (got {set(got)})")
+
+    # 19. Inline comment after whitespace truncates the line.
+    f, req = make_filter(f"good:1 {M_GOOD} # busy node\nother:1")
+    got = await run_inlet(f, req, n=10)
+    check(set(got) == {"good", "other"}, f"inline comment ignored (got {set(got)})")
+
+    # 20. '#' glued to a token is part of the token, not a comment
+    #     (unknown token -> ignored either way, model still routable).
+    f, req = make_filter("good:1 #tag\nother:1")
+    got = await run_inlet(f, req, n=10)
+    check(set(got) == {"good", "other"}, f"hash inside token is not a comment (got {set(got)})")
+
+    # 21. Commented-out node is excluded: only the active node routes.
+    f, req = make_filter("good:1\n# other:1 {M_GOOD}")
+    got = await run_inlet(f, req, n=10)
+    check(set(got) == {"good"}, f"commented-out node excluded (got {set(got)})")
+
+    # 22. All nodes commented out -> no routable lines, base model kept.
+    f, req = make_filter("# good:1\n# other:1", status=True)
+    got = await run_inlet(f, req, n=5)
+    check(set(got) == {BASE}, f"all-commented stays on base (got {set(got)})")
+
 
 asyncio.run(main())
 
